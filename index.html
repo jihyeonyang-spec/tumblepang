@@ -1,0 +1,2066 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>데굴팡 — TumblePang</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    :root {
+      --green:        #2BAE66;
+      --green-dark:   #1F8A4F;
+      --green-tint:   #E8F5EE;
+      --text-1:       #191F28;
+      --text-2:       #4E5968;
+      --text-3:       #8B95A1;
+      --border:       #E5E8EB;
+      --bg-1:         #FFFFFF;
+      --bg-2:         #F9FAFB;
+      --bg-3:         #F2F4F6;
+      --danger:       #F04452;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-1);
+      color: var(--text-1);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Pretendard, Roboto, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      -webkit-font-smoothing: antialiased;
+    }
+    .title-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.4px;
+      color: var(--text-1);
+    }
+    .subtitle {
+      margin-top: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-3);
+    }
+    #stage {
+      position: relative;
+      width: 600px;
+      height: 660px;
+    }
+    canvas {
+      background: #FFFFFF;
+      box-shadow: 0 8px 28px rgba(25,31,40,0.06), 0 2px 6px rgba(25,31,40,0.04);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      image-rendering: auto;
+      display: block;
+    }
+    .hint-bar {
+      margin-top: 14px;
+      padding: 10px 18px;
+      background: var(--bg-2);
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-3);
+      letter-spacing: -0.1px;
+    }
+    .hint-bar b { color: var(--text-2); font-weight: 700; margin: 0 2px; }
+    #room-input {
+      position: absolute;
+      left: 50%;
+      top: 288px;
+      transform: translateX(-50%);
+      width: 260px;
+      height: 56px;
+      font-size: 24px;
+      font-weight: 700;
+      text-align: center;
+      text-transform: uppercase;
+      background: #FFFFFF;
+      color: var(--text-1);
+      border: 1.5px solid var(--border);
+      border-radius: 14px;
+      font-family: "JetBrains Mono", "Courier New", monospace;
+      letter-spacing: 4px;
+      outline: none;
+      display: none;
+      transition: border-color 120ms ease, box-shadow 120ms ease;
+    }
+    #room-input::placeholder { color: #C5CBD2; font-weight: 600; }
+    #room-input:focus {
+      border-color: var(--green);
+      box-shadow: 0 0 0 4px rgba(43,174,102,0.18);
+    }
+  </style>
+</head>
+<body>
+  <div class="title-wrap">
+    <h1>데굴팡</h1>
+    <div class="subtitle">TumblePang · AI 대전 · 온라인 2P</div>
+  </div>
+  <div id="stage">
+    <canvas id="game" width="600" height="660"></canvas>
+    <input id="room-input" type="text" maxlength="10" placeholder="CRAZY-XXXX" autocomplete="off" />
+  </div>
+  <div class="hint-bar">
+    <b>방향키</b> 이동 · <b>Space</b> 물풍선/바늘 · <b>R</b> 메뉴
+  </div>
+
+<script>
+(() => {
+  // ============================================================
+  // 상수
+  // ============================================================
+  const TILE = 40;
+  const GRID = 15;
+  const EMPTY = 0, BLOCK = 1, BOX = 2;
+
+  const BALLOON_FUSE_MS  = 2500;
+  const EXPLOSION_DUR_MS = 500;
+  const BOX_DENSITY      = 0.55;
+
+  // 난이도별 AI 파라미터
+  const DIFFICULTY_CONFIG = {
+    easy:   { tickMs: 900, randomMoveChance: 0.35, seekItems: true, safeBombs: false, escapeDepth: 3, targetDepth: 10, label: "쉬움",   color: "#7be37b" },
+    medium: { tickMs: 500, randomMoveChance: 0.00, seekItems: true, safeBombs: true,  escapeDepth: 6, targetDepth: 20, label: "중간",   color: "#5ec8ff" },
+    hard:   { tickMs: 280, randomMoveChance: 0.00, seekItems: true, safeBombs: true,  escapeDepth: 8, targetDepth: 30, label: "어려움", color: "#ff6868" },
+  };
+  const DIFFICULTY_KEYS = ["easy", "medium", "hard"];
+
+  // V2
+  const TRAP_TIMEOUT_MS    = 8000;
+  const TRAP_WARN_MS       = 2500;
+  let itemDropChance = 0.30;
+
+  // 스프라이트 시트 로딩
+  const spriteSheet = new Image();
+  spriteSheet.src = "resource/character.png";
+  // 1행: 상(pos1) 하(pos2) 좌(pos3) 우(pos4)
+  // 2행: 하걷기×2(pos1,2) 상걷기×2(pos3,4)
+  // 3행: 우걷기×2(pos1,2) 좌걷기×2(pos3,4)
+  // 4행: 갇힌×2
+  const SP = {
+    red: {
+      down:      {sx:9,  sy:15, sw:65,sh:61},
+      up:        {sx:93, sy:15, sw:65,sh:61},
+      right:     {sx:181,sy:15, sw:57,sh:61},
+      left:      {sx:265,sy:15, sw:56,sh:61},
+      downWalk:  [{sx:11, sy:101,sw:62,sh:59},{sx:95, sy:101,sw:62,sh:59}],
+      upWalk:    [{sx:180,sy:101,sw:60,sh:59},{sx:262,sy:101,sw:61,sh:59}],
+      leftWalk:  [{sx:16, sy:181,sw:56,sh:61},{sx:95, sy:181,sw:56,sh:61}],
+      rightWalk: [{sx:183,sy:181,sw:56,sh:61},{sx:262,sy:181,sw:56,sh:61}],
+      trapped:   [{sx:14, sy:261,sw:61,sh:54},{sx:94, sy:261,sw:62,sh:54}],
+    },
+    blue: {
+      down:      {sx:11, sy:337,sw:62,sh:60},
+      up:        {sx:94, sy:337,sw:63,sh:60},
+      left:      {sx:182,sy:337,sw:56,sh:60},
+      right:     {sx:265,sy:337,sw:56,sh:60},
+      downWalk:  [{sx:12, sy:422,sw:60,sh:59},{sx:97, sy:422,sw:61,sh:59}],
+      upWalk:    [{sx:179,sy:422,sw:61,sh:59},{sx:262,sy:422,sw:62,sh:59}],
+      rightWalk: [{sx:16, sy:504,sw:57,sh:59},{sx:96, sy:504,sw:58,sh:59}],
+      leftWalk:  [{sx:180,sy:504,sw:59,sh:59},{sx:261,sy:504,sw:57,sh:59}],
+      trapped:   [{sx:17, sy:591,sw:62,sh:53},{sx:99, sy:591,sw:55,sh:53}],
+    },
+    balloon: {sx:8,sy:661,sw:76,sh:75},
+  };
+
+  const MAX_BALLOONS       = 5;
+  const MAX_RANGE          = 5;
+  const MAX_SPEED_LEVEL    = 2;
+  const SPEED_LEVEL_MS     = [130, 100, 75];
+  const AI_NEEDLE_DELAY_MS = 600;
+  const PERP_SNAP_THRESHOLD = 0.3;
+
+  const ITEM = { BALLOON: "balloon", RANGE: "range", SPEED: "speed", NEEDLE: "needle" };
+
+  // 아이템 스프라이트 시트
+  const itemSheet = new Image();
+  itemSheet.src = "resource/item.png";
+  const ITEM_SP = {
+    [ITEM.BALLOON]: {sx:24,  sy:196, sw:123, sh:130},
+    [ITEM.RANGE]:   {sx:210, sy:196, sw:103, sh:130},
+    [ITEM.NEEDLE]:  {sx:57,  sy:364, sw:59,  sh:128},
+    [ITEM.SPEED]:   {sx:196, sy:364, sw:123, sh:128},
+    bomb:           {sx:25,  sy:28,  sw:121, sh:119},
+  };
+
+  const ITEM_WEIGHTS = [
+    { type: ITEM.BALLOON, w: 0.30 },
+    { type: ITEM.RANGE,   w: 0.30 },
+    { type: ITEM.SPEED,   w: 0.25 },
+    { type: ITEM.NEEDLE,  w: 0.15 },
+  ];
+
+  // V3: 온라인 멀티플레이
+  const SYNC_RATE_MS = 50;            // 호스트 → 게스트 상태 전송 주기 (20Hz)
+  const DISCONNECT_TIMEOUT_MS = 3000; // 게스트가 이만큼 상태 못 받으면 연결 끊김 간주
+  const ROOM_PREFIX = "CRAZY-";
+
+  // URL 의 ?room=CRAZY-XXXX 파라미터 — 있으면 페이지 로드 시 자동 참여
+  function getUrlRoomCode() {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      const v = p.get("room");
+      return v ? v.toUpperCase() : null;
+    } catch (_) { return null; }
+  }
+  // 현재 페이지 URL 에 room 파라미터 박은 공유용 URL
+  function shareUrlFor(code) {
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set("room", code);
+      return u.toString();
+    } catch (_) {
+      return window.location.href + "?room=" + code;
+    }
+  }
+  // 캔버스 레이아웃: 상단 HUD 전용 영역 + 그 아래 정사각 플레이필드
+  const PF     = GRID * TILE;     // 600 — 플레이필드 한 변
+  const HUD_H  = 60;              // 상단 HUD 영역 높이
+  const CW     = PF;              // 600 — 캔버스 너비
+  const CH     = PF + HUD_H;      // 660 — 캔버스 총 높이
+  const PEER_CFG = {
+    debug: 1,
+    config: { iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+    ]},
+  };
+
+  // 토스 스타일 팔레트: 화이트 중심 + 톤다운 그린 액센트
+  // 게임 필드는 캐릭터(빨강/파랑 스프라이트)와 어울리도록 따뜻한 크림 + 슬레이트 블록 + 코랄 상자
+  const COLOR = {
+    // UI
+    accent:    "#2BAE66",         // 메인 그린
+    accentDark:"#1F8A4F",
+    accentTint:"#E8F5EE",
+    text1:     "#191F28",
+    text2:     "#4E5968",
+    text3:     "#8B95A1",
+    border:    "#E5E8EB",
+    bg1:       "#FFFFFF",
+    bg2:       "#F9FAFB",
+    bg3:       "#F2F4F6",
+    danger:    "#F04452",
+    // 게임 필드
+    grassA:    "#F7ECD5",  boxLo:  "#D9744E",
+    grassB:    "#F1E2C3",
+    block:     "#8FA0BD",  blockHi:"#B0BFD8", blockLo:"#6F7E9A",
+    box:       "#FFA075",  boxHi:  "#FFBA97",
+    // 캐릭터/이펙트
+    player:    "#3a7afe",  ai:     "#e64545",
+    balloon:   "#5ec8ff",  balloonHi:"#bfeaff",
+    blastCore: "#FFE5C2",  blastEdge:"#FF9F66",
+    trapSafe:  "#5ec8ff",  trapWarn:"#ff8a1f", trapDanger:"#ff4a4a", trapEdge:"#ffffff",
+    // 오버레이/HUD
+    overlay:   "rgba(25,31,40,0.45)",
+    win:       "#2BAE66",  lose:   "#F04452",
+    itemBalloon:"#5ec8ff", itemRange:"#ff8a3a", itemSpeed:"#ffd84a", itemNeedle:"#cdd2da",
+    hudBg:     "#FFFFFF",  hudText:"#191F28",
+    online:    "#2BAE66",
+  };
+
+  // ============================================================
+  // 게임 상태
+  // ============================================================
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const roomInput = document.getElementById("room-input");
+
+  // HiDPI: 버퍼를 devicePixelRatio 배로 키워 텍스트/그래픽 선명하게 렌더링
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas["width"]  = CW * dpr;
+  canvas["height"] = CH * dpr;
+  canvas.style.width  = CW + "px";
+  canvas.style.height = CH + "px";
+  ctx.scale(dpr, dpr);
+
+  let map;
+  let player, ai;
+  let balloons;
+  let explosions;
+  let items;
+  let lastAITick;
+  let gameOver;          // "win" | "lose" | null
+  let gameState;         // "menu" | "playing" | "ended"
+  let difficulty;
+  let hoveredBtn;
+
+  // V3
+  let mode = null;       // "ai" | "online"
+  let menuPage = "mode"; // "mode" | "difficulty" | "online_choice" | "hosting_wait" | "join_input" | "connecting"
+  let localSlot = null;  // "player" (호스트/AI모드) | "ai" (게스트)
+  let peer = null;
+  let connection = null;
+  let connStatus = "idle"; // "idle" | "hosting" | "joining" | "connected" | "disconnected" | "error"
+  let connError = null;
+  let roomCode = "";
+  let lastSyncSend = 0;
+  let lastStateRecv = 0;
+  let toastMsg = null;   // { text, until }
+  const keysRemote = {};
+
+  // ============================================================
+  // 맵 / 캐릭터
+  // ============================================================
+  function generateMap() {
+    const m = [];
+    for (let y = 0; y < GRID; y++) {
+      const row = [];
+      for (let x = 0; x < GRID; x++) {
+        if (x === 0 || y === 0 || x === GRID-1 || y === GRID-1) row.push(BLOCK);
+        else if (x % 2 === 0 && y % 2 === 0) row.push(BLOCK);
+        else row.push(Math.random() < BOX_DENSITY ? BOX : EMPTY);
+      }
+      m.push(row);
+    }
+    const clearAround = (sx, sy) => {
+      const cells = [[sx,sy],[sx+1,sy],[sx,sy+1],[sx-1,sy],[sx,sy-1]];
+      for (const [x,y] of cells) {
+        if (x>0 && y>0 && x<GRID-1 && y<GRID-1 && m[y][x] !== BLOCK) m[y][x] = EMPTY;
+      }
+    };
+    clearAround(1, 1);
+    clearAround(GRID-2, GRID-2);
+    return m;
+  }
+
+  function makeChar(gx, gy, color) {
+    return {
+      gx, gy, px: gx*TILE, py: gy*TILE,
+      moving: false,
+      moveFromX: 0, moveFromY: 0, moveToX: 0, moveToY: 0, moveStart: 0,
+      facing: { x: 0, y: 1 }, pendingDir: null,
+      trapped: false, trappedAt: 0, alive: true, color,
+      maxBalloons: 1, activeBalloons: 0,
+      range: 1, speedLevel: 0, moveMs: SPEED_LEVEL_MS[0],
+      hasNeedle: false,
+    };
+  }
+
+  function slotChar(slot) { return slot === "player" ? player : ai; }
+  function slotName(c) { return c === player ? "player" : "ai"; }
+
+  function resetGame() {
+    map = generateMap();
+    player = makeChar(1, 1, COLOR.player);
+    ai     = makeChar(GRID-2, GRID-2, COLOR.ai);
+    balloons = [];
+    explosions = [];
+    items = [];
+    lastAITick = performance.now();
+    gameOver = null;
+    lastSyncSend = 0;
+    lastStateRecv = performance.now();
+    // 키 입력 잔류 제거
+    for (const k in keysRemote) keysRemote[k] = false;
+  }
+
+  function showMenu() {
+    gameState = "menu";
+    menuPage = "mode";
+    hoveredBtn = -1;
+    gameOver = null;
+    closeNetwork();
+    updateRoomInputVisibility();
+  }
+
+  function startGame() {
+    resetGame();
+    gameState = "playing";
+    updateRoomInputVisibility();
+  }
+
+  function closeNetwork() {
+    if (connection) { try { connection.close(); } catch(_) {} connection = null; }
+    if (peer) { try { peer.destroy(); } catch(_) {} peer = null; }
+    connStatus = "idle";
+    connError = null;
+    roomCode = "";
+    mode = null;
+    localSlot = null;
+  }
+
+  // ============================================================
+  // 입력
+  // ============================================================
+  const keys = {};
+  window.addEventListener("keydown", (e) => {
+    if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," ","Space"].includes(e.key) ||
+        e.code === "Space") {
+      // 입력박스에 포커스 있을 때는 막지 않음(코드 입력 방해 방지)
+      if (document.activeElement !== roomInput) e.preventDefault();
+    }
+    if (e.repeat) return;
+    keys[e.code] = true;
+
+    // 메뉴 상태
+    if (gameState === "menu") {
+      handleMenuKey(e);
+      return;
+    }
+    if (gameState === "ended") {
+      if (e.code === "KeyR") showMenu();
+      return;
+    }
+
+    // 플레이 상태 — 누구의 입력인가에 따라 분기
+    if (mode === "online" && localSlot === "ai") {
+      // 게스트: 시뮬레이션 안 하고 호스트로 입력 송신
+      if (isGameKey(e.code)) sendInput(e.code, "press");
+      if (e.code === "KeyR") { sendInput("KeyR", "press"); showMenu(); }
+      return;
+    }
+
+    // 호스트 또는 AI 모드: 로컬 입력으로 player 슬롯 조작
+    if (e.code === "KeyR") { showMenu(); return; }
+    if (!player.alive) return;
+    if (e.code === "Space") {
+      if (player.trapped && player.hasNeedle) {
+        player.trapped = false;
+        player.hasNeedle = false;
+      } else if (!player.trapped) {
+        placeBalloon(player);
+        // 풍선 설치 직후 이미 누르고 있는 방향키가 있으면 즉시 이동 시작
+        if (!player.moving) {
+          for (const d of heldDirs("player")) { if (requestMove(player, d.x, d.y)) break; }
+        }
+      }
+      return;
+    }
+    if (player.trapped) return;
+    const dir = keyToDir(e.code);
+    if (dir) requestMove(player, dir.x, dir.y);
+  });
+
+  window.addEventListener("keyup", (e) => {
+    keys[e.code] = false;
+    if (gameState === "playing" && mode === "online" && localSlot === "ai" && isGameKey(e.code)) {
+      sendInput(e.code, "release");
+    }
+  });
+
+  function handleMenuKey(e) {
+    // 모드 페이지: 1=AI, 2=온라인
+    if (menuPage === "mode") {
+      if (e.code === "Digit1" || e.code === "Numpad1") { menuPage = "difficulty"; mode = "ai"; }
+      else if (e.code === "Digit2" || e.code === "Numpad2") { menuPage = "online_choice"; mode = "online"; }
+      return;
+    }
+    if (menuPage === "difficulty") {
+      if (e.code === "Escape") { menuPage = "mode"; mode = null; return; }
+      if (e.code === "Digit1" || e.code === "Numpad1") { difficulty = "easy";   localSlot = "player"; startGame(); }
+      else if (e.code === "Digit2" || e.code === "Numpad2") { difficulty = "medium"; localSlot = "player"; startGame(); }
+      else if (e.code === "Digit3" || e.code === "Numpad3") { difficulty = "hard";   localSlot = "player"; startGame(); }
+      return;
+    }
+    if (menuPage === "online_choice") {
+      if (e.code === "Escape") { menuPage = "mode"; mode = null; return; }
+      if (e.code === "Digit1" || e.code === "Numpad1") hostRoom();
+      else if (e.code === "Digit2" || e.code === "Numpad2") { menuPage = "join_input"; updateRoomInputVisibility(); roomInput.focus(); }
+      return;
+    }
+    if (menuPage === "hosting_wait") {
+      if (e.code === "Escape") { closeNetwork(); menuPage = "online_choice"; }
+      return;
+    }
+    if (menuPage === "join_input") {
+      if (e.code === "Escape") { closeNetwork(); menuPage = "online_choice"; updateRoomInputVisibility(); return; }
+      if (e.code === "Enter" && document.activeElement === roomInput) {
+        joinRoom(roomInput.value.trim());
+      }
+      return;
+    }
+    if (menuPage === "connecting") {
+      if (e.code === "Escape") { closeNetwork(); menuPage = "online_choice"; }
+      return;
+    }
+  }
+
+  function keyToDir(code) {
+    switch (code) {
+      case "ArrowUp":    return {x:0,y:-1};
+      case "ArrowDown":  return {x:0,y: 1};
+      case "ArrowLeft":  return {x:-1,y:0};
+      case "ArrowRight": return {x: 1,y:0};
+    }
+    return null;
+  }
+  function isGameKey(code) {
+    return code.startsWith("Arrow") || code === "Space";
+  }
+
+  function canvasMousePos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) * (CW / rect.width),
+      y: (e.clientY - rect.top)  * (CH / rect.height),
+    };
+  }
+  canvas.addEventListener("mousemove", (e) => {
+    if (gameState !== "menu") { hoveredBtn = -1; return; }
+    const { x, y } = canvasMousePos(e);
+    hoveredBtn = -1;
+    const buttons = currentMenuButtons();
+    for (let i = 0; i < buttons.length; i++) {
+      const b = buttons[i];
+      if (x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h) { hoveredBtn = i; break; }
+    }
+  });
+  canvas.addEventListener("click", (e) => {
+    if (gameState !== "menu") return;
+    const { x, y } = canvasMousePos(e);
+    const buttons = currentMenuButtons();
+    for (let i = 0; i < buttons.length; i++) {
+      const b = buttons[i];
+      if (x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h) { b.onClick(); return; }
+    }
+  });
+
+  // ============================================================
+  // 이동 / 입력 라우팅
+  // ============================================================
+  function requestMove(c, dx, dy) {
+    if (!c.alive || c.trapped) return false;
+    if (c.moving) {
+      const curDx = Math.sign(c.moveToX - c.moveFromX);
+      const curDy = Math.sign(c.moveToY - c.moveFromY);
+      const dot = dx*curDx + dy*curDy;
+      const now = performance.now();
+      const t = Math.min(1, (now - c.moveStart) / c.moveMs);
+
+      if (dot === -1) {
+        const backX = c.gx + dx, backY = c.gy + dy;
+        if (canEnter(backX, backY)) {
+          [c.moveFromX, c.moveToX] = [c.moveToX, c.moveFromX];
+          [c.moveFromY, c.moveToY] = [c.moveToY, c.moveFromY];
+          c.gx = backX; c.gy = backY;
+          c.facing = { x: dx, y: dy };
+          c.moveStart = now - (1 - t) * c.moveMs;
+          c.pendingDir = null;
+          return true;
+        }
+      }
+      if (dot === 0 && t >= PERP_SNAP_THRESHOLD) {
+        c.moving = false;
+        c.px = c.moveToX; c.py = c.moveToY;
+        tryPickupItem(c);
+        return requestMove(c, dx, dy);
+      }
+      c.pendingDir = { x: dx, y: dy };
+      return false;
+    }
+    c.facing = { x: dx, y: dy };
+    const nx = c.gx + dx, ny = c.gy + dy;
+    if (!canEnter(nx, ny)) return false;
+    c.moveFromX = c.px; c.moveFromY = c.py;
+    c.moveToX = nx*TILE; c.moveToY = ny*TILE;
+    c.gx = nx; c.gy = ny;
+    c.moving = true;
+    c.moveStart = performance.now();
+    return true;
+  }
+
+  function canEnter(x, y) {
+    if (x < 0 || y < 0 || x >= GRID || y >= GRID) return false;
+    if (map[y][x] !== EMPTY) return false;
+    for (const b of balloons) if (b.gx === x && b.gy === y) return false;
+    return true;
+  }
+
+  function updateMovement(c, now) {
+    if (!c.moving) return;
+    const t = Math.min(1, (now - c.moveStart) / c.moveMs);
+    c.px = c.moveFromX + (c.moveToX - c.moveFromX) * t;
+    c.py = c.moveFromY + (c.moveToY - c.moveFromY) * t;
+    if (c.pendingDir && t >= 0.8) {
+      const d = c.pendingDir;
+      const curDx = Math.sign(c.moveToX - c.moveFromX);
+      const curDy = Math.sign(c.moveToY - c.moveFromY);
+      if (d.x * curDx + d.y * curDy === 0) {
+        c.pendingDir = null; c.moving = false;
+        c.px = c.moveToX; c.py = c.moveToY;
+        tryPickupItem(c); requestMove(c, d.x, d.y); return;
+      }
+    }
+    if (t >= 1) {
+      c.moving = false;
+      c.px = c.moveToX; c.py = c.moveToY;
+      tryPickupItem(c);
+      // 다음 입력 선택: pendingDir(최근 탭) → 누르고 있는 방향들 순서대로
+      if (c.pendingDir) {
+        const d = c.pendingDir; c.pendingDir = null;
+        if (requestMove(c, d.x, d.y)) return;
+      }
+      const slot = slotName(c);
+      // AI 모드에서 ai 슬롯은 decideAI 가 다음 명령을 pendingDir 로 던져주므로 held 키 무시
+      if (mode === "ai" && slot === "ai") return;
+      const held = heldDirs(slot);
+      for (const d of held) {
+        if (requestMove(c, d.x, d.y)) return;
+      }
+    }
+  }
+
+  // 누른 방향키를 모두 반환 — 첫 방향이 막혀있어도 다음을 시도해 코너에서 자연스럽게 꺾인다
+  function heldDirs(slot) {
+    const k = (slot === "player") ? keys : keysRemote;
+    const out = [];
+    if (k["ArrowUp"])    out.push({x:0,y:-1});
+    if (k["ArrowDown"])  out.push({x:0,y: 1});
+    if (k["ArrowLeft"])  out.push({x:-1,y:0});
+    if (k["ArrowRight"]) out.push({x: 1,y:0});
+    return out;
+  }
+
+  // ============================================================
+  // 아이템
+  // ============================================================
+  function dropItemFromBox(gx, gy, now) {
+    if (Math.random() >= itemDropChance) return;
+    if (items.some(it => it.gx === gx && it.gy === gy)) return;
+    const r = Math.random();
+    let acc = 0, picked = ITEM_WEIGHTS[0].type;
+    for (const w of ITEM_WEIGHTS) { acc += w.w; if (r < acc) { picked = w.type; break; } }
+    items.push({ gx, gy, type: picked, spawnedAt: now });
+  }
+
+  function applyItem(c, type) {
+    switch (type) {
+      case ITEM.BALLOON: c.maxBalloons = Math.min(c.maxBalloons + 1, MAX_BALLOONS); break;
+      case ITEM.RANGE:   c.range       = Math.min(c.range + 1, MAX_RANGE); break;
+      case ITEM.SPEED:
+        c.speedLevel = Math.min(c.speedLevel + 1, MAX_SPEED_LEVEL);
+        c.moveMs = SPEED_LEVEL_MS[c.speedLevel];
+        break;
+      case ITEM.NEEDLE:  c.hasNeedle = true; break;
+    }
+  }
+
+  function tryPickupItem(c) {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.gx === c.gx && it.gy === c.gy) {
+        applyItem(c, it.type);
+        items.splice(i, 1);
+        return;
+      }
+    }
+  }
+
+  // ============================================================
+  // 풍선/폭발
+  // ============================================================
+  function placeBalloon(c) {
+    if (!c.alive || c.trapped) return;
+    if (c.activeBalloons >= c.maxBalloons) return;
+    const bx = c.moving ? Math.round(c.px / TILE) : c.gx;
+    const by = c.moving ? Math.round(c.py / TILE) : c.gy;
+    for (const b of balloons) if (b.gx === bx && b.gy === by) return;
+    balloons.push({
+      gx: bx, gy: by,
+      ownerSlot: slotName(c),
+      placedAt: performance.now(),
+      range: c.range,
+      exploded: false
+    });
+    c.activeBalloons++;
+  }
+
+  function simulateBlast(gx, gy, range) {
+    const tiles = [{x: gx, y: gy}];
+    const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+    for (const [dx, dy] of dirs) {
+      for (let i = 1; i <= range; i++) {
+        const nx = gx + dx*i, ny = gy + dy*i;
+        if (nx<0||ny<0||nx>=GRID||ny>=GRID) break;
+        const t = map[ny][nx];
+        if (t === BLOCK) break;
+        tiles.push({x:nx, y:ny});
+        if (t === BOX) break;
+      }
+    }
+    return tiles;
+  }
+
+  function updateBalloons(now) {
+    const toExplode = [];
+    for (const b of balloons) {
+      if (!b.exploded && now - b.placedAt >= BALLOON_FUSE_MS) toExplode.push(b);
+    }
+    while (toExplode.length) {
+      const b = toExplode.shift();
+      if (b.exploded) continue;
+      explode(b, now, toExplode);
+    }
+  }
+
+  // explode: 십자 전파로 상자 파괴/캐릭터 갇힘, 폭발 칸 위의 다른 풍선은 연쇄 폭발
+  function explode(b, now, queue) {
+    b.exploded = true;
+    const tiles = simulateBlast(b.gx, b.gy, b.range);
+    explosions.push({ tiles, expiresAt: now + EXPLOSION_DUR_MS });
+
+    const owner = slotChar(b.ownerSlot);
+    if (owner) owner.activeBalloons = Math.max(0, owner.activeBalloons - 1);
+    const idx = balloons.indexOf(b);
+    if (idx >= 0) balloons.splice(idx, 1);
+
+    for (const t of tiles) {
+      // 기존 아이템 먼저 제거 (상자에서 새로 드랍되는 아이템은 보존)
+      const ii = items.findIndex(it => it.gx === t.x && it.gy === t.y);
+      if (ii >= 0) items.splice(ii, 1);
+      if (map[t.y][t.x] === BOX) {
+        map[t.y][t.x] = EMPTY;
+        dropItemFromBox(t.x, t.y, now);
+      }
+    }
+    for (const other of balloons) {
+      if (other.exploded) continue;
+      for (const t of tiles) {
+        if (other.gx === t.x && other.gy === t.y) { queue.push(other); break; }
+      }
+    }
+    for (const c of [player, ai]) {
+      if (!c.alive || c.trapped) continue;
+      for (const t of tiles) {
+        if (c.gx === t.x && c.gy === t.y) {
+          c.trapped = true;
+          c.trappedAt = now;
+          break;
+        }
+      }
+    }
+  }
+
+  function updateExplosions(now) {
+    for (let i = explosions.length - 1; i >= 0; i--) {
+      if (explosions[i].expiresAt <= now) explosions.splice(i, 1);
+    }
+  }
+
+  function checkTouchKill() {
+    if (!player.alive || !ai.alive) return;
+    if (player.gx !== ai.gx || player.gy !== ai.gy) return;
+    if (player.trapped && !ai.trapped) {
+      player.alive = false;
+      gameOver = (localSlot === "player") ? "lose" : "win";
+    } else if (ai.trapped && !player.trapped) {
+      ai.alive = false;
+      gameOver = (localSlot === "player") ? "win" : "lose";
+    }
+  }
+
+  // ============================================================
+  // AI 로직 (AI 모드 전용)
+  // ============================================================
+  function dangerSet() {
+    const danger = new Set();
+    const add = (x,y) => danger.add(x+","+y);
+    for (const b of balloons) {
+      const sim = simulateBlast(b.gx, b.gy, b.range);
+      for (const t of sim) add(t.x, t.y);
+    }
+    for (const ex of explosions) for (const t of ex.tiles) add(t.x, t.y);
+    return danger;
+  }
+  function bfsEscape(startX, startY, danger, virtualBalloon=null, maxDepth=6) {
+    const visited = new Map();
+    const key = (x,y) => x+","+y;
+    visited.set(key(startX, startY), null);
+    const queue = [{x:startX, y:startY, depth:0, first:null}];
+    const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+    const isBalloonAt = (x,y) => {
+      for (const b of balloons) if (b.gx===x && b.gy===y) return true;
+      if (virtualBalloon && virtualBalloon.x===x && virtualBalloon.y===y) return true;
+      return false;
+    };
+    while (queue.length) {
+      const cur = queue.shift();
+      if (cur.depth > 0 && !danger.has(key(cur.x,cur.y))) return cur.first;
+      if (cur.depth >= maxDepth) continue;
+      for (const [dx,dy] of dirs) {
+        const nx = cur.x+dx, ny = cur.y+dy;
+        if (nx<0||ny<0||nx>=GRID||ny>=GRID) continue;
+        if (map[ny][nx] !== EMPTY) continue;
+        if (isBalloonAt(nx,ny)) continue;
+        const k = key(nx,ny);
+        if (visited.has(k)) continue;
+        visited.set(k, true);
+        const first = cur.first || {x:dx, y:dy};
+        queue.push({x:nx, y:ny, depth:cur.depth+1, first});
+      }
+    }
+    return null;
+  }
+  function bfsTarget(startX, startY, isTarget, maxDepth=20) {
+    const visited = new Map();
+    const key = (x,y) => x+","+y;
+    visited.set(key(startX,startY), null);
+    const queue = [{x:startX, y:startY, first:null, depth:0}];
+    const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+    while (queue.length) {
+      const cur = queue.shift();
+      if ((cur.x!==startX||cur.y!==startY) && isTarget(cur.x, cur.y)) return cur.first;
+      if (cur.depth >= maxDepth) continue;
+      for (const [dx,dy] of dirs) {
+        const nx = cur.x+dx, ny = cur.y+dy;
+        if (nx<0||ny<0||nx>=GRID||ny>=GRID) continue;
+        const k = key(nx,ny);
+        if (visited.has(k)) continue;
+        const isTgt = isTarget(nx, ny);
+        const passable = isTgt || (map[ny][nx] === EMPTY && !balloons.some(b=>b.gx===nx&&b.gy===ny));
+        if (!passable) continue;
+        visited.set(k, true);
+        const first = cur.first || {x:dx,y:dy};
+        queue.push({x:nx, y:ny, first, depth: cur.depth+1});
+      }
+    }
+    return null;
+  }
+
+  function decideAI(now) {
+    if (!ai.alive || ai.trapped || ai.moving) return;
+    const cfg = DIFFICULTY_CONFIG[difficulty];
+
+    const danger = dangerSet();
+    const inDanger = danger.has(ai.gx+","+ai.gy);
+
+    if (cfg.randomMoveChance > 0 && !inDanger && Math.random() < cfg.randomMoveChance) {
+      const dirs = shuffle([[1,0],[-1,0],[0,1],[0,-1]]);
+      for (const [dx,dy] of dirs) if (canEnter(ai.gx+dx, ai.gy+dy)) { requestMove(ai, dx, dy); return; }
+      return;
+    }
+    if (inDanger) {
+      const step = bfsEscape(ai.gx, ai.gy, danger, null, cfg.escapeDepth);
+      if (step) { requestMove(ai, step.x, step.y); return; }
+      const dirs = shuffle([[1,0],[-1,0],[0,1],[0,-1]]);
+      for (const [dx,dy] of dirs) if (canEnter(ai.gx+dx, ai.gy+dy)) { requestMove(ai, dx, dy); return; }
+      return;
+    }
+    if (cfg.seekItems && items.length > 0) {
+      const step = bfsTarget(ai.gx, ai.gy, (x,y) => items.some(it=>it.gx===x&&it.gy===y), 6);
+      if (step && !danger.has((ai.gx+step.x)+","+(ai.gy+step.y)) && canEnter(ai.gx+step.x, ai.gy+step.y)) {
+        requestMove(ai, step.x, step.y);
+        return;
+      }
+    }
+    if (ai.activeBalloons < ai.maxBalloons) {
+      const blast = simulateBlast(ai.gx, ai.gy, ai.range);
+      let willHitBox = false, willHitPlayer = false;
+      for (const t of blast) {
+        if (t.x === ai.gx && t.y === ai.gy) continue;
+        if (map[t.y][t.x] === BOX) willHitBox = true;
+        if (player.alive && !player.trapped && player.gx === t.x && player.gy === t.y) willHitPlayer = true;
+      }
+      if (willHitBox || willHitPlayer) {
+        if (cfg.safeBombs) {
+          const virtualDanger = new Set(danger);
+          for (const t of blast) virtualDanger.add(t.x+","+t.y);
+          const escape = bfsEscape(ai.gx, ai.gy, virtualDanger, {x:ai.gx, y:ai.gy}, cfg.escapeDepth);
+          if (escape) { placeBalloon(ai); requestMove(ai, escape.x, escape.y); return; }
+        } else {
+          placeBalloon(ai);
+          const dirs = shuffle([[1,0],[-1,0],[0,1],[0,-1]]);
+          for (const [dx,dy] of dirs) if (canEnter(ai.gx+dx, ai.gy+dy)) { requestMove(ai, dx, dy); return; }
+          return;
+        }
+      }
+    }
+    const isPlayer = (x,y) => player.alive && player.gx===x && player.gy===y;
+    let step = bfsTarget(ai.gx, ai.gy, isPlayer, cfg.targetDepth);
+    if (!step) step = bfsTarget(ai.gx, ai.gy, (x,y) => map[y][x] === BOX, cfg.targetDepth);
+    if (step && canEnter(ai.gx+step.x, ai.gy+step.y) && !danger.has((ai.gx+step.x)+","+(ai.gy+step.y))) {
+      requestMove(ai, step.x, step.y);
+      return;
+    }
+    const dirs = shuffle([[1,0],[-1,0],[0,1],[0,-1]]);
+    for (const [dx,dy] of dirs) {
+      if (canEnter(ai.gx+dx, ai.gy+dy) && !danger.has((ai.gx+dx)+","+(ai.gy+dy))) {
+        requestMove(ai, dx, dy);
+        return;
+      }
+    }
+  }
+
+  function shuffle(arr) {
+    for (let i = arr.length-1; i > 0; i--) {
+      const j = Math.floor(Math.random()*(i+1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  // ============================================================
+  // PeerJS / 네트워크
+  // ============================================================
+  function generateRoomCode() {
+    // 헷갈리기 쉬운 0/O/1/I 제외한 32자 알파벳에서 4자
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let s = "";
+    for (let i = 0; i < 4; i++) s += chars[Math.floor(Math.random()*chars.length)];
+    return ROOM_PREFIX + s;
+  }
+
+  // 호스트: 자신의 peer 를 생성하고 게스트 접속 대기
+  function hostRoom() {
+    if (typeof Peer === "undefined") { showToast("온라인 기능 사용 불가 (PeerJS 미로드)", 3000); return; }
+    closeNetwork();
+    mode = "online";
+    localSlot = "player";
+    connStatus = "hosting";
+    menuPage = "hosting_wait";
+    updateRoomInputVisibility();
+    roomCode = generateRoomCode();
+    try {
+      peer = new Peer(roomCode, PEER_CFG);
+    } catch (e) { onPeerError(e); return; }
+    peer.on("error", e => {
+      if (e && e.type === "unavailable-id") {
+        // 코드 충돌 — 재생성
+        try { peer.destroy(); } catch(_) {}
+        roomCode = generateRoomCode();
+        try {
+          peer = new Peer(roomCode, PEER_CFG);
+          attachHostHandlers();
+        } catch (e2) { onPeerError(e2); }
+      } else {
+        onPeerError(e);
+      }
+    });
+    attachHostHandlers();
+  }
+  function attachHostHandlers() {
+    peer.on("open", () => { /* 코드 준비 완료 */ });
+    peer.on("connection", c => {
+      connection = c;
+      c.on("open", () => {
+        connStatus = "connected";
+        startGame();
+        showToast("상대 접속! 게임 시작", 1500);
+      });
+      c.on("data", msg => handleGuestMessage(msg));
+      c.on("close", () => onDisconnect());
+      c.on("error", e => onPeerError(e));
+    });
+  }
+
+  // 게스트: 코드로 호스트에 접속
+  function joinRoom(rawCode) {
+    if (typeof Peer === "undefined") { showToast("온라인 기능 사용 불가 (PeerJS 미로드)", 3000); return; }
+    const code = rawCode.toUpperCase();
+    if (!code.startsWith(ROOM_PREFIX)) {
+      showToast("코드 형식: " + ROOM_PREFIX + "XXXX", 2500);
+      return;
+    }
+    closeNetwork();
+    mode = "online";
+    localSlot = "ai";
+    connStatus = "joining";
+    menuPage = "connecting";
+    updateRoomInputVisibility();
+    try {
+      peer = new Peer(undefined, PEER_CFG);
+    } catch (e) { onPeerError(e); return; }
+    peer.on("error", e => onPeerError(e));
+    peer.on("open", () => {
+      try {
+        connection = peer.connect(code, { reliable: true });
+      } catch (e) { onPeerError(e); return; }
+      // 12초 내 연결 미확립 시 타임아웃 처리
+      const connectTimeout = setTimeout(() => {
+        if (connStatus !== "connected") onPeerError({ type: "connection-timeout" });
+      }, 12000);
+      connection.on("open", () => {
+        clearTimeout(connectTimeout);
+        connStatus = "connected";
+        resetGame();   // 게스트: player/ai/balloons 등 초기화 — 미리 안 하면 첫 패킷에서 TypeError 크래시
+        lastStateRecv = performance.now();
+      });
+      connection.on("data", msg => handleHostMessage(msg));
+      connection.on("close", () => onDisconnect());
+      connection.on("error", e => onPeerError(e));
+    });
+  }
+
+  function onPeerError(e) {
+    console.warn("Peer error", e);
+    connStatus = "error";
+    const errMap = { "peer-unavailable": "코드를 찾을 수 없음", "connection-timeout": "연결 시간 초과", "network": "네트워크 오류", "unavailable-id": "코드 충돌 (재시도)" };
+    connError = errMap[e && e.type] || String(e && e.type || "알 수 없는 오류");
+    // 게스트가 연결 실패하면 입력 화면으로
+    if (menuPage === "connecting") {
+      menuPage = "join_input";
+      updateRoomInputVisibility();
+      showToast("연결 실패: " + connError, 3500);
+    } else if (menuPage === "hosting_wait") {
+      showToast("호스팅 오류: " + connError, 3500);
+    }
+  }
+
+  function onDisconnect() {
+    if (connStatus === "disconnected") return;
+    connStatus = "disconnected";
+    if (gameState === "playing") {
+      // 일시정지 + 메시지 — R 키로 메뉴 복귀
+      showToast("상대방 연결 끊김 — R 키로 메뉴", 4000);
+    }
+  }
+
+  function sendInput(code, action) {
+    if (!connection || !connection.open) return;
+    try {
+      connection.send({ type: "input", code, action, t: performance.now() });
+    } catch (_) {}
+  }
+
+  function sendState(now) {
+    if (!connection || !connection.open) return;
+    try {
+      connection.send(serializeState(now));
+    } catch (_) {}
+  }
+
+  function serializeChar(c) {
+    return {
+      gx: c.gx, gy: c.gy, px: c.px, py: c.py,
+      m: c.moving, mfx: c.moveFromX, mfy: c.moveFromY, mtx: c.moveToX, mty: c.moveToY, ms: c.moveStart,
+      fx: c.facing.x, fy: c.facing.y,
+      tr: c.trapped, ta: c.trappedAt, a: c.alive,
+      mb: c.maxBalloons, ab: c.activeBalloons,
+      r: c.range, sl: c.speedLevel, mv: c.moveMs, hn: c.hasNeedle,
+    };
+  }
+  function deserializeChar(s, target, hostNow, guestNow) {
+    target.gx = s.gx; target.gy = s.gy; target.px = s.px; target.py = s.py;
+    target.moving = s.m;
+    target.moveFromX = s.mfx; target.moveFromY = s.mfy;
+    target.moveToX = s.mtx; target.moveToY = s.mty;
+    target.moveStart = (s.m && hostNow != null) ? guestNow - (hostNow - s.ms) : s.ms;
+    target.facing = { x: s.fx, y: s.fy };
+    target.trapped = s.tr; target.trappedAt = s.ta; target.alive = s.a;
+    target.maxBalloons = s.mb; target.activeBalloons = s.ab;
+    target.range = s.r; target.speedLevel = s.sl; target.moveMs = s.mv;
+    target.hasNeedle = s.hn;
+  }
+  function serializeState(now) {
+    return {
+      type: "state",
+      t: now,
+      map,
+      p: serializeChar(player),
+      a: serializeChar(ai),
+      bs: balloons.map(b => ({ gx:b.gx, gy:b.gy, os:b.ownerSlot, pa:b.placedAt, r:b.range })),
+      es: explosions.map(e => ({ ts:e.tiles, ex:e.expiresAt })),
+      is: items.map(it => ({ gx:it.gx, gy:it.gy, t:it.type, s:it.spawnedAt })),
+      go: gameOver,
+    };
+  }
+
+  // 호스트로부터 받은 상태 스냅샷을 in-place 적용 (객체 재생성 없이 GC 부담 최소화)
+  function applyRemoteState(s) {
+    const guestNow = performance.now();
+    map = s.map;
+    deserializeChar(s.p, player, s.t, guestNow);
+    deserializeChar(s.a, ai,     s.t, guestNow);
+    balloons.length = 0;
+    for (const b of s.bs) balloons.push({ gx:b.gx, gy:b.gy, ownerSlot:b.os, placedAt:b.pa, range:b.r, exploded:false });
+    explosions.length = 0;
+    for (const e of s.es) explosions.push({ tiles:e.ts, expiresAt:e.ex });
+    items.length = 0;
+    for (const it of s.is) items.push({ gx:it.gx, gy:it.gy, type:it.t, spawnedAt:it.s });
+    gameOver = s.go;
+    if (gameOver) gameState = "ended";
+    else if (gameState !== "playing") gameState = "playing";
+  }
+
+  function handleHostMessage(msg) {
+    if (!msg) return;
+    if (msg.type === "state") {
+      lastStateRecv = performance.now();
+      applyRemoteState(msg);
+    }
+  }
+
+  // 호스트가 게스트로부터 받은 입력 → ai 슬롯의 조작으로 라우팅
+  function handleGuestMessage(msg) {
+    if (!msg) return;
+    if (msg.type !== "input") return;
+    const code = msg.code, action = msg.action;
+    if (action === "press") {
+      keysRemote[code] = true;
+      if (code === "Space") {
+        if (ai.trapped && ai.hasNeedle) { ai.trapped = false; ai.hasNeedle = false; }
+        else if (!ai.trapped) {
+          placeBalloon(ai);
+          if (!ai.moving) {
+            for (const d of heldDirs("ai")) { if (requestMove(ai, d.x, d.y)) break; }
+          }
+        }
+        return;
+      }
+      if (ai.trapped) return;
+      const dir = keyToDir(code);
+      if (dir) requestMove(ai, dir.x, dir.y);
+    } else if (action === "release") {
+      keysRemote[code] = false;
+    }
+  }
+
+  // ============================================================
+  // 색 보간 헬퍼
+  // ============================================================
+  function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return { r:(n>>16)&255, g:(n>>8)&255, b:n&255 }; }
+  function lerp(a, b, t) { return a + (b-a)*t; }
+  function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+  function lerpColor(c1, c2, t) {
+    const a = hexToRgb(c1), b = hexToRgb(c2);
+    return `rgb(${Math.round(lerp(a.r,b.r,t))},${Math.round(lerp(a.g,b.g,t))},${Math.round(lerp(a.b,b.b,t))})`;
+  }
+
+  // ============================================================
+  // UI 헬퍼: 토스트, 입력박스, 클립보드
+  // ============================================================
+  function showToast(text, durMs) {
+    toastMsg = { text, until: performance.now() + (durMs || 2000) };
+  }
+  // 토스 스타일 토스트: 흰 카드 + 부드러운 그림자 + 다크 텍스트
+  function drawToast(now) {
+    if (!toastMsg || now > toastMsg.until) { toastMsg = null; return; }
+    const t = toastMsg;
+    const alpha = clamp01((t.until - now) / 400);
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, alpha < 1 ? alpha : 1);
+    ctx.font = "700 13px -apple-system, 'Segoe UI', sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const padX = 18;
+    const tw = ctx.measureText(t.text).width;
+    const w = tw + padX*2, h = 38;
+    const x = CW/2 - w/2, y = CH - 76;
+    // 그림자 + 카드
+    ctx.shadowColor = "rgba(25,31,40,0.18)";
+    ctx.shadowBlur = 20; ctx.shadowOffsetY = 6;
+    ctx.fillStyle = "#FFFFFF";
+    roundRect(x, y, w, h, 19); ctx.fill();
+    ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+    // 미세 보더
+    ctx.strokeStyle = COLOR.border; ctx.lineWidth = 1;
+    roundRect(x, y, w, h, 19); ctx.stroke();
+    // 텍스트
+    ctx.fillStyle = COLOR.text1;
+    ctx.fillText(t.text, CW/2, y + h/2);
+    ctx.restore();
+    ctx.textBaseline = "alphabetic";
+  }
+
+  function copyToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => showToast("복사됨: " + text, 1800),
+        () => fallbackCopy(text)
+      );
+    } else {
+      fallbackCopy(text);
+    }
+  }
+  function fallbackCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.left = "-9999px";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); showToast("복사됨: " + text, 1800); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+
+  function updateRoomInputVisibility() {
+    const visible = (gameState === "menu" && menuPage === "join_input");
+    roomInput.style.display = visible ? "block" : "none";
+    if (visible) {
+      roomInput.value = roomInput.value.toUpperCase();
+    }
+  }
+  roomInput.addEventListener("input", () => {
+    roomInput.value = roomInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "");
+  });
+
+  // ============================================================
+  // 렌더
+  // ============================================================
+  function render(now) {
+    if (gameState === "menu") {
+      // 메뉴는 전체 캔버스(660px) 사용
+      renderMenu(now);
+      drawToast(now);
+      return;
+    }
+    // playing/ended: 상단 HUD 영역(60px) + 그 아래 플레이필드(600x600)
+    // HUD 영역 배경: 화이트 (HUD pill 이 떠 있는 헤더처럼 보이게)
+    ctx.fillStyle = COLOR.bg1;
+    ctx.fillRect(0, 0, CW, HUD_H);
+
+    // 플레이필드는 y=HUD_H 로 평행이동 후 기존 그리드 그리기 그대로 사용
+    ctx.save();
+    ctx.translate(0, HUD_H);
+    for (let y = 0; y < GRID; y++) {
+      for (let x = 0; x < GRID; x++) {
+        ctx.fillStyle = (x+y) % 2 === 0 ? COLOR.grassA : COLOR.grassB;
+        ctx.fillRect(x*TILE, y*TILE, TILE, TILE);
+      }
+    }
+    for (let y = 0; y < GRID; y++) {
+      for (let x = 0; x < GRID; x++) {
+        const t = map[y][x];
+        if (t === BLOCK) drawBlock(x, y);
+        else if (t === BOX) drawBox(x, y);
+      }
+    }
+    for (const it of items) drawItem(it, now);
+    for (const b of balloons) drawBalloon(b, now);
+    for (const ex of explosions) drawExplosion(ex, now);
+    if (ai.alive) drawChar(ai, now, slotName(ai) === localSlot);
+    if (player.alive) drawChar(player, now, slotName(player) === localSlot);
+    ctx.restore();
+
+    drawHUD();
+
+    if (connStatus === "disconnected" && mode === "online") {
+      drawDisconnectOverlay();
+    } else if (gameOver) {
+      drawEndOverlay();
+    }
+    drawToast(now);
+  }
+
+  // 블록: 플랫 슬레이트 블루 단색 + 0.2px 거의 검정 외곽선
+  function drawBlock(x, y) {
+    const px = x*TILE, py = y*TILE;
+    ctx.fillStyle = COLOR.block;
+    roundRect(px+2, py+2, TILE-4, TILE-4, 6); ctx.fill();
+    ctx.strokeStyle = "rgba(0,0,0,0.98)"; ctx.lineWidth = 0.2;
+    roundRect(px+2, py+2, TILE-4, TILE-4, 6); ctx.stroke();
+  }
+  // 상자: 플랫 코랄 단색 + 0.2px 거의 검정 외곽선 + 같은 두께의 십자 줄(파괴 가능 식별)
+  function drawBox(x, y) {
+    const px = x*TILE, py = y*TILE;
+    ctx.fillStyle = COLOR.box;
+    roundRect(px+3, py+3, TILE-6, TILE-6, 6); ctx.fill();
+    ctx.strokeStyle = "rgba(0,0,0,0.98)"; ctx.lineWidth = 0.2;
+    roundRect(px+3, py+3, TILE-6, TILE-6, 6); ctx.stroke();
+    // 십자 줄
+    ctx.beginPath();
+    ctx.moveTo(px+TILE/2, py+5); ctx.lineTo(px+TILE/2, py+TILE-5); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(px+5, py+TILE/2); ctx.lineTo(px+TILE-5, py+TILE/2); ctx.stroke();
+  }
+
+  function drawItem(it, now) {
+    const cx = it.gx*TILE + TILE/2;
+    const cy = it.gy*TILE + TILE/2 + Math.sin(now/300 + it.gx*0.7) * 2;
+    drawItemIcon(cx, cy, it.type, 1);
+  }
+  function drawItemIcon(cx, cy, type, scale) {
+    const sp = ITEM_SP[type];
+    if (itemSheet.complete && itemSheet.naturalWidth > 0 && sp) {
+      const size = TILE * 0.78 * scale;
+      const ratio = sp.sw / sp.sh;
+      const iw = ratio >= 1 ? size : size * ratio;
+      const ih = ratio >= 1 ? size / ratio : size;
+      ctx.drawImage(itemSheet, sp.sx, sp.sy, sp.sw, sp.sh, cx - iw/2, cy - ih/2, iw, ih);
+      return;
+    }
+    // 폴백: 도형 렌더링
+    ctx.save(); ctx.translate(cx, cy); ctx.scale(scale, scale);
+    switch (type) {
+      case ITEM.BALLOON: {
+        ctx.fillStyle = COLOR.itemBalloon;
+        ctx.beginPath(); ctx.arc(0,0,11,0,Math.PI*2); ctx.fill();
+        ctx.strokeStyle = "#1f7ea6"; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(0,0,11,0,Math.PI*2); ctx.stroke();
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(-1.5,-6,3,12); ctx.fillRect(-6,-1.5,12,3);
+        break;
+      }
+      case ITEM.RANGE: {
+        ctx.fillStyle = COLOR.itemRange;
+        ctx.fillRect(-7,-2,14,4); ctx.fillRect(-2,-7,4,14);
+        break;
+      }
+      case ITEM.SPEED: {
+        ctx.fillStyle = COLOR.itemSpeed;
+        ctx.beginPath(); ctx.arc(0,0,10,0,Math.PI*2); ctx.fill();
+        break;
+      }
+      case ITEM.NEEDLE: {
+        ctx.fillStyle = COLOR.itemNeedle;
+        ctx.beginPath();
+        ctx.moveTo(0,-10); ctx.lineTo(1.6,-7); ctx.lineTo(1.6,8); ctx.lineTo(-1.6,8); ctx.lineTo(-1.6,-7);
+        ctx.closePath(); ctx.fill();
+        break;
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawBalloon(b, now) {
+    const cx = b.gx*TILE + TILE/2;
+    const cy = b.gy*TILE + TILE/2;
+    const t  = (now - b.placedAt) / BALLOON_FUSE_MS;
+    const pulse = 1 + Math.sin(now/80) * 0.07 * Math.max(0, (t-0.6)/0.4);
+    if (itemSheet.complete && itemSheet.naturalWidth > 0) {
+      const sp = ITEM_SP.bomb;
+      const size = TILE * 0.92 * pulse;
+      const ratio = sp.sw / sp.sh;
+      const iw = ratio >= 1 ? size : size * ratio;
+      const ih = ratio >= 1 ? size / ratio : size;
+      ctx.drawImage(itemSheet, sp.sx, sp.sy, sp.sw, sp.sh, cx - iw/2, cy - ih/2, iw, ih);
+    } else {
+      const r = (TILE*0.46) * pulse;
+      ctx.fillStyle = COLOR.balloon;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle = "#2a90c8"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.stroke();
+    }
+  }
+  function drawExplosion(ex, now) {
+    const remain = ex.expiresAt - now;
+    const alpha = Math.min(1, remain / EXPLOSION_DUR_MS);
+    for (const t of ex.tiles) {
+      const px = t.x*TILE, py = t.y*TILE;
+      ctx.globalAlpha = alpha;
+      const grad = ctx.createRadialGradient(px+TILE/2, py+TILE/2, 4, px+TILE/2, py+TILE/2, TILE/2);
+      grad.addColorStop(0, COLOR.blastCore);
+      grad.addColorStop(1, COLOR.blastEdge);
+      ctx.fillStyle = grad;
+      ctx.fillRect(px+2, py+2, TILE-4, TILE-4);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawChar(c, now, isLocal) {
+    const cx = c.px + TILE/2;
+    const cy = c.py + TILE/2;
+    const sprOk = spriteSheet.complete && spriteSheet.naturalWidth > 0;
+    const colorKey = (c === player) ? "red" : "blue";
+    const spr = SP[colorKey];
+
+    // 스프라이트 프레임 선택
+    let frame;
+    const walkFrame = Math.floor(now / 160) % 2;
+    if (c.trapped) {
+      frame = spr.trapped[Math.floor(now / 280) % 2];
+    } else if (c.moving) {
+      const fx = c.facing.x, fy = c.facing.y;
+      if      (fy > 0) frame = spr.downWalk[walkFrame];
+      else if (fy < 0) frame = spr.upWalk[walkFrame];
+      else if (fx < 0) frame = spr.leftWalk[walkFrame];
+      else             frame = spr.rightWalk[walkFrame];
+    } else {
+      const fx = c.facing.x, fy = c.facing.y;
+      if      (fy > 0) frame = spr.down;
+      else if (fy < 0) frame = spr.up;
+      else if (fx < 0) frame = spr.left;
+      else             frame = spr.right;
+    }
+
+    const dw = TILE * 1.0, dh = TILE * 1.0;
+    const dx = c.px;
+    const dy = c.py;
+
+    if (sprOk) {
+      ctx.drawImage(spriteSheet, frame.sx, frame.sy, frame.sw, frame.sh, dx, dy, dw, dh);
+    } else {
+      // 폴백: 원 렌더링
+      const r = TILE * 0.36;
+      ctx.fillStyle = c.color;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.35)"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.stroke();
+      const ex = c.facing.x * 2, ey = c.facing.y * 2;
+      ctx.fillStyle = "#fff";
+      ctx.beginPath(); ctx.arc(cx-5+ex, cy-3+ey, 3.2, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(cx+5+ex, cy-3+ey, 3.2, 0, Math.PI*2); ctx.fill();
+    }
+
+    // 온라인 모드: 로컬 캐릭터 "YOU" 마커
+    if (isLocal && mode === "online") {
+      ctx.save();
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 10px -apple-system, 'Segoe UI', sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+      ctx.strokeStyle = "rgba(0,0,0,0.7)"; ctx.lineWidth = 3;
+      ctx.strokeText("YOU", cx, dy - 2);
+      ctx.fillText("YOU", cx, dy - 2);
+      ctx.restore();
+    }
+
+    if (c.trapped) {
+      const elapsed = now - c.trappedAt;
+      const p = clamp01(elapsed / TRAP_TIMEOUT_MS);
+      const remainMs = TRAP_TIMEOUT_MS - elapsed;
+      const danger = remainMs < TRAP_WARN_MS;
+
+      // 가두는 물풍선 오버레이: 점점 진해짐
+      if (sprOk) {
+        const bsp = SP.balloon;
+        const bw = TILE * 1.1, bh = TILE * 1.1;
+        ctx.globalAlpha = 0.30 + 0.70 * p;
+        ctx.drawImage(spriteSheet, bsp.sx, bsp.sy, bsp.sw, bsp.sh,
+          cx - bw/2, cy - bh/2, bw, bh);
+        ctx.globalAlpha = 1;
+      }
+
+      // 타이머 링
+      const r = TILE * 0.36;
+      let ringColor;
+      if (p < 0.5) ringColor = lerpColor(COLOR.trapSafe, COLOR.trapWarn, p*2);
+      else         ringColor = lerpColor(COLOR.trapWarn, COLOR.trapDanger, (p-0.5)*2);
+      const pulseR = danger ? Math.sin(now/70)*2 : 0;
+      const ringR = (sprOk ? TILE * 0.52 : r * 1.4) + pulseR;
+      ctx.strokeStyle = ringColor; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(cx, cy, ringR, 0, Math.PI*2); ctx.stroke();
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR + 3, -Math.PI/2, -Math.PI/2 + Math.PI*2*(1-p), false);
+      ctx.stroke();
+    }
+  }
+
+  // HUD: 캔버스 상단 HUD_H 영역(0..60)에 얹는 흰 알약 — 게임 필드는 이 아래에 위치하므로 가리지 않음
+  function drawHUD() {
+    const hx = 16, hy = 10, hw = CW - 32, hh = 40;
+    ctx.save();
+    ctx.shadowColor = "rgba(25,31,40,0.10)";
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = COLOR.hudBg;
+    roundRect(hx, hy, hw, hh, 22); ctx.fill();
+    ctx.restore();
+    // 미세 보더
+    ctx.strokeStyle = COLOR.border; ctx.lineWidth = 1;
+    roundRect(hx, hy, hw, hh, 22); ctx.stroke();
+
+    drawSide(hx + 16, hy + hh/2, player, "left");
+    drawSide(hx + hw - 16, hy + hh/2, ai, "right");
+
+    // 중앙 라벨 — 작은 알약 형태
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    let labelText = "", labelColor = COLOR.accent;
+    if (mode === "ai") {
+      const cfg = DIFFICULTY_CONFIG[difficulty];
+      labelText = "AI · " + cfg.label;
+      labelColor = cfg.color;
+    } else if (mode === "online") {
+      const tag = localSlot === "player" ? "HOST" : "GUEST";
+      labelText = "● ONLINE · " + tag;
+    }
+    if (labelText) {
+      ctx.font = "700 11px -apple-system, 'Segoe UI', sans-serif";
+      const tw = ctx.measureText(labelText).width;
+      const padX = 10, padY = 5;
+      const pillW = tw + padX*2, pillH = 22;
+      const px = CW/2 - pillW/2, py = hy + hh/2 - pillH/2;
+      ctx.fillStyle = COLOR.accentTint;
+      roundRect(px, py, pillW, pillH, 11); ctx.fill();
+      ctx.fillStyle = labelColor;
+      ctx.fillText(labelText, CW/2, hy + hh/2 + 1);
+    }
+    ctx.textBaseline = "alphabetic";
+  }
+
+  function drawSide(x, y, c, align) {
+    // 컬러 도트
+    ctx.fillStyle = c.color;
+    ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI*2); ctx.fill();
+    const slots = [
+      { type: ITEM.BALLOON, value: c.maxBalloons },
+      { type: ITEM.RANGE,   value: c.range },
+      { type: ITEM.SPEED,   value: c.speedLevel + 1 },
+      { type: ITEM.NEEDLE,  value: c.hasNeedle ? 1 : 0 },
+    ];
+    const step = 42;
+    const baseX = align === "left" ? x + 14 : x - 14 - step*(slots.length-1);
+    ctx.font = "700 12px -apple-system, 'Segoe UI', sans-serif";
+    ctx.textBaseline = "middle"; ctx.textAlign = "left";
+    for (let i = 0; i < slots.length; i++) {
+      const sx = baseX + i*step;
+      const s = slots[i];
+      const dim = (s.type === ITEM.NEEDLE) ? !s.value : false;
+      ctx.globalAlpha = dim ? 0.25 : 1;
+      drawItemIcon(sx, y, s.type, 0.62);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = dim ? COLOR.text3 : COLOR.text1;
+      if (s.type === ITEM.NEEDLE) ctx.fillText(s.value ? "✓" : "·", sx + 11, y);
+      else ctx.fillText("×" + s.value, sx + 10, y);
+    }
+  }
+
+  // 종료 모달: 어두운 백드롭 위에 깔끔한 흰 카드
+  function drawModalCard(w, h) {
+    // 백드롭
+    ctx.fillStyle = COLOR.overlay;
+    ctx.fillRect(0, 0, CW, CH);
+    // 카드
+    const x = (CW - w)/2, y = (CH - h)/2;
+    ctx.save();
+    ctx.shadowColor = "rgba(25,31,40,0.20)";
+    ctx.shadowBlur = 32; ctx.shadowOffsetY = 8;
+    ctx.fillStyle = "#FFFFFF";
+    roundRect(x, y, w, h, 24); ctx.fill();
+    ctx.restore();
+    return { x, y };
+  }
+
+  function drawEndOverlay() {
+    const card = drawModalCard(380, 280);
+    const cx = CW/2, cy = card.y + 70;
+    const win = gameOver === "win";
+
+    // 상단 컬러 점 + 이모지 느낌
+    ctx.fillStyle = win ? COLOR.win : COLOR.danger;
+    ctx.beginPath(); ctx.arc(cx, cy - 16, 28, 0, Math.PI*2); ctx.fill();
+    ctx.font = "700 28px -apple-system, 'Segoe UI', sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#fff";
+    ctx.fillText(win ? "✓" : "×", cx, cy - 16);
+
+    // 큰 타이틀
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 32px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText(win ? "승리했어요" : "패배했어요", cx, cy + 40);
+
+    // 서브 라벨 (mode/difficulty)
+    let subText;
+    if (mode === "ai") {
+      const cfg = DIFFICULTY_CONFIG[difficulty];
+      subText = "AI 대전 · " + cfg.label;
+    } else {
+      subText = "온라인 2P";
+    }
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 13px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText(subText, cx, cy + 72);
+
+    // CTA
+    ctx.font = "700 13px -apple-system, 'Segoe UI', sans-serif";
+    const ctaText = "R 키를 눌러 메뉴로";
+    const ctaW = ctx.measureText(ctaText).width + 24;
+    const ctaH = 36;
+    const ctaX = cx - ctaW/2, ctaY = cy + 100;
+    ctx.fillStyle = COLOR.accentTint;
+    roundRect(ctaX, ctaY, ctaW, ctaH, 18); ctx.fill();
+    ctx.fillStyle = COLOR.accent;
+    ctx.fillText(ctaText, cx, ctaY + ctaH/2);
+    ctx.textBaseline = "alphabetic";
+  }
+
+  function drawDisconnectOverlay() {
+    const card = drawModalCard(380, 240);
+    const cx = CW/2, cy = card.y + 70;
+
+    // 경고 아이콘
+    ctx.fillStyle = COLOR.danger;
+    ctx.beginPath(); ctx.arc(cx, cy - 16, 28, 0, Math.PI*2); ctx.fill();
+    ctx.font = "700 30px -apple-system, 'Segoe UI', sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#fff";
+    ctx.fillText("!", cx, cy - 18);
+
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 26px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText("연결이 끊겼어요", cx, cy + 40);
+
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 13px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("상대방과의 연결이 종료되었습니다", cx, cy + 70);
+
+    ctx.font = "700 13px -apple-system, 'Segoe UI', sans-serif";
+    const ctaText = "R 키를 눌러 메뉴로";
+    const ctaW = ctx.measureText(ctaText).width + 24;
+    const ctaH = 36;
+    const ctaX = cx - ctaW/2, ctaY = cy + 96;
+    ctx.fillStyle = COLOR.accentTint;
+    roundRect(ctaX, ctaY, ctaW, ctaH, 18); ctx.fill();
+    ctx.fillStyle = COLOR.accent;
+    ctx.fillText(ctaText, cx, ctaY + ctaH/2);
+    ctx.textBaseline = "alphabetic";
+  }
+
+  // ============================================================
+  // 메뉴 렌더 + 버튼
+  // ============================================================
+  function renderMenu(now) {
+    // 배경: 순수 화이트
+    ctx.fillStyle = COLOR.bg1;
+    ctx.fillRect(0, 0, CW, CH);
+
+    // 매우 미세한 떠다니는 장식 (분위기용, 거의 보이지 않게)
+    const decoTypes = [ITEM.BALLOON, ITEM.RANGE, ITEM.SPEED, ITEM.NEEDLE];
+    for (let i = 0; i < 8; i++) {
+      const t = (now/2400 + i*0.7) % 1;
+      const cx = ((i*97) % CW);
+      const cy = CH * t - 30;
+      ctx.globalAlpha = 0.05;
+      drawItemIcon(cx, cy, decoTypes[i % decoTypes.length], 1.4);
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    if (menuPage === "mode") renderModePage();
+    else if (menuPage === "difficulty") renderDifficultyPage();
+    else if (menuPage === "online_choice") renderOnlineChoice();
+    else if (menuPage === "hosting_wait") renderHostingWait(now);
+    else if (menuPage === "join_input") renderJoinInput();
+    else if (menuPage === "connecting") renderConnecting(now);
+  }
+
+  // 페이지별 버튼 정의(렌더 + 클릭 처리 공유)
+  function currentMenuButtons() {
+    if (gameState !== "menu") return [];
+    if (menuPage === "mode") return modeButtons();
+    if (menuPage === "difficulty") return difficultyButtons();
+    if (menuPage === "online_choice") return onlineChoiceButtons();
+    if (menuPage === "hosting_wait") return hostingWaitButtons();
+    if (menuPage === "join_input") return joinInputButtons();
+    if (menuPage === "connecting") return connectingButtons();
+    return [];
+  }
+
+  // --- 1) 모드 선택 ---
+  function modeButtons() {
+    const w = 230, h = 110, gap = 24;
+    const y = CH/2 + 50;
+    const startX = (CW - (2*w + gap)) / 2;
+    const bw = 32, bh = 32, by = CH/2 - 22;
+    return [
+      { x:startX,         y, w, h, label:"AI 대전",   sub:"혼자 플레이",  variant:"card", idx:1,
+        onClick:()=>{ menuPage="difficulty"; mode="ai"; hoveredBtn=-1; } },
+      { x:startX+w+gap,   y, w, h, label:"온라인 2P", sub:"초대코드로 친구와", variant:"card", idx:2,
+        onClick:()=>{ menuPage="online_choice"; mode=null; hoveredBtn=-1; } },
+      // 아이템 확률 +/- (ghost 버튼)
+      { x:CW/2-90-bw, y:by, w:bw, h:bh, label:"−", variant:"ghost", radius:10,
+        onClick:()=>{ itemDropChance = Math.max(0, Math.round((itemDropChance-0.10)*10)/10); } },
+      { x:CW/2+90,    y:by, w:bw, h:bh, label:"+", variant:"ghost", radius:10,
+        onClick:()=>{ itemDropChance = Math.min(1.0, Math.round((itemDropChance+0.10)*10)/10); } },
+    ];
+  }
+  function renderModePage() {
+    // 큰 타이틀
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 40px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText("어떻게 플레이할까요?", CW/2, 198);
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 14px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("키보드 1 / 2 또는 클릭", CW/2, 228);
+
+    // 아이템 확률 라벨
+    const by = CH/2 - 22, bh = 32;
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "600 12px -apple-system, 'Segoe UI', sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.fillText("아이템 확률", CW/2, by - 22);
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "700 22px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText(Math.round(itemDropChance*100) + "%", CW/2, by + bh/2);
+    ctx.textBaseline = "alphabetic";
+
+    drawButtons(modeButtons());
+
+    // 카드 안에 들어갈 큰 아이콘 + 텍스트
+    drawModeCardContents();
+  }
+  function drawModeCardContents() {
+    // 좌측 카드(AI 대전): 작은 AI 뱃지
+    const btns = modeButtons();
+    const b1 = btns[0], b2 = btns[1];
+    // 좌측: AI 칩
+    drawPill(b1.x + 20, b1.y + 18, "AI", COLOR.accent);
+    // 우측: ONLINE 칩
+    drawPill(b2.x + 20, b2.y + 18, "ONLINE", COLOR.accent);
+  }
+  function drawPill(x, y, text, color) {
+    ctx.font = "700 10px -apple-system, 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const padX = 8, padY = 4;
+    const w = ctx.measureText(text).width + padX*2;
+    const h = 18;
+    ctx.fillStyle = COLOR.accentTint;
+    roundRect(x, y, w, h, 9); ctx.fill();
+    ctx.fillStyle = color;
+    ctx.fillText(text, x + padX, y + h/2);
+    ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+  }
+
+  // --- 2) 난이도 선택 ---
+  // 카드 variant, 상단 컬러바로 난이도 강도 표현
+  function difficultyButtons() {
+    const w = 160, h = 110, gap = 18;
+    const totalW = 3*w + 2*gap;
+    const startX = (CW - totalW) / 2;
+    const y = CH/2 - 20;
+    return DIFFICULTY_KEYS.map((k, i) => {
+      const cfg = DIFFICULTY_CONFIG[k];
+      return {
+        x: startX + i*(w+gap), y, w, h,
+        label: cfg.label, sub: i+1 + " 키",
+        variant: "card", color: COLOR.accent,
+        accentBar: cfg.color,
+        idx: i+1,
+        onClick: () => { difficulty = k; localSlot = "player"; startGame(); }
+      };
+    });
+  }
+  function renderDifficultyPage() {
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 36px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText("난이도를 골라주세요", CW/2, 200);
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 14px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("키보드 1 / 2 / 3 또는 클릭", CW/2, 230);
+
+    drawButtons(difficultyButtons());
+
+    // 하단 BACK 힌트
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 12px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("ESC 로 이전", CW/2, CH/2 + 160);
+  }
+
+  // --- 3) 온라인: 호스트/참여 선택 ---
+  function onlineChoiceButtons() {
+    const w = 230, h = 110, gap = 24;
+    const y = CH/2 + 10;
+    const startX = (CW - (2*w + gap)) / 2;
+    return [
+      { x:startX,       y, w, h, label:"방 만들기", sub:"호스트가 됩니다",  variant:"primary", idx:1,
+        onClick: hostRoom },
+      { x:startX+w+gap, y, w, h, label:"참여하기",  sub:"코드를 입력하세요", variant:"secondary", idx:2,
+        onClick: ()=>{ menuPage="join_input"; updateRoomInputVisibility(); roomInput.focus(); hoveredBtn=-1; } },
+    ];
+  }
+  function renderOnlineChoice() {
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 36px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText("온라인 2P", CW/2, 198);
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 14px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("방을 만들거나 코드를 입력하세요", CW/2, 228);
+    drawButtons(onlineChoiceButtons());
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 12px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("ESC 로 이전", CW/2, CH/2 + 170);
+  }
+
+  // --- 4) 호스트 대기 ---
+  function hostingWaitButtons() {
+    const cardW = 320, cardH = 86;
+    const x = (CW - cardW) / 2;
+    const yCode = CH/2 - 90;
+    const btnW = 154, btnH = 44, btnGap = 12;
+    const btnY = yCode + cardH + 14;
+    const btnStartX = (CW - (btnW*2 + btnGap)) / 2;
+    return [
+      { x, y: yCode, w: cardW, h: cardH,
+        label: roomCode || "···",
+        sub: "탭하여 코드만 복사",
+        variant: "code",
+        labelSize: 30,
+        idx: 0,
+        onClick: () => { if (roomCode) copyToClipboard(roomCode); } },
+      { x: btnStartX, y: btnY, w: btnW, h: btnH,
+        label: "🔗 링크 복사", variant: "primary", idx: 0,
+        onClick: () => { if (roomCode) copyToClipboard(shareUrlFor(roomCode)); } },
+      { x: btnStartX + btnW + btnGap, y: btnY, w: btnW, h: btnH,
+        label: "코드 복사", variant: "secondary", idx: 0,
+        onClick: () => { if (roomCode) copyToClipboard(roomCode); } },
+      { x: (CW - 120)/2, y: CH/2 + 130, w: 120, h: 40,
+        label: "취소", variant: "ghost", idx: 0,
+        onClick: () => { closeNetwork(); menuPage = "online_choice"; } },
+    ];
+  }
+  function renderHostingWait(now) {
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 28px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText("초대 코드", CW/2, 200);
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 13px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("아래 코드 또는 링크를 상대에게 전달하세요", CW/2, 230);
+
+    drawButtons(hostingWaitButtons());
+
+    // 스피너 + 대기 메시지 (액션 버튼들 아래, 취소 위)
+    const spinAngle = (now/200) % (Math.PI*2);
+    const spy = CH/2 + 90;
+    ctx.fillStyle = COLOR.text2;
+    ctx.font = "500 13px -apple-system, 'Segoe UI', sans-serif";
+    ctx.textBaseline = "middle";
+    const waitLabel = "상대방을 기다리고 있어요";
+    const labelW = ctx.measureText(waitLabel).width;
+    const spinR = 9, gap = 8;
+    const blockW = spinR*2 + gap + labelW;
+    const spx = CW/2 - blockW/2 + spinR;
+    ctx.save();
+    ctx.translate(spx, spy);
+    ctx.rotate(spinAngle);
+    ctx.strokeStyle = COLOR.accent; ctx.lineWidth = 2.5; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(0, 0, spinR, 0, Math.PI*1.3); ctx.stroke();
+    ctx.restore();
+    ctx.fillText(waitLabel, spx + spinR + gap + labelW/2, spy);
+    ctx.textBaseline = "alphabetic";
+
+    if (connStatus === "error" && connError) {
+      ctx.fillStyle = COLOR.danger;
+      ctx.font = "600 13px -apple-system, 'Segoe UI', sans-serif";
+      ctx.fillText("오류: " + connError, CW/2, CH/2 + 195);
+    }
+  }
+
+  // --- 5) 코드 입력 ---
+  function joinInputButtons() {
+    const w = 260, h = 52;
+    const yBtn = 362;
+    return [
+      { x: (CW - w)/2, y: yBtn, w, h, label: "접속하기", sub: "Enter",
+        variant: "primary", idx: 0,
+        onClick: () => { joinRoom(roomInput.value.trim()); } },
+      { x: (CW - 120)/2, y: yBtn + 66, w: 120, h: 40,
+        label: "취소", variant: "ghost", idx: 0,
+        onClick: () => { closeNetwork(); menuPage = "online_choice"; updateRoomInputVisibility(); } },
+    ];
+  }
+  function renderJoinInput() {
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 28px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText("참여하기", CW/2, 200);
+    ctx.fillStyle = COLOR.text3;
+    ctx.font = "500 13px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("호스트에게 받은 코드를 입력하세요", CW/2, 230);
+    // input 박스 자체는 DOM <input> (CSS 에서 토스 스타일)
+    drawButtons(joinInputButtons());
+  }
+
+  // --- 6) 게스트 연결 중 ---
+  function connectingButtons() {
+    return [
+      { x: (CW - 120)/2, y: CH/2 + 100, w: 120, h: 40,
+        label: "취소", variant: "ghost", idx: 0,
+        onClick: () => { closeNetwork(); menuPage = "online_choice"; updateRoomInputVisibility(); } },
+    ];
+  }
+  function renderConnecting(now) {
+    ctx.fillStyle = COLOR.text1;
+    ctx.font = "800 28px -apple-system, 'Segoe UI', Pretendard, sans-serif";
+    ctx.fillText("연결 중", CW/2, 230);
+
+    const spinAngle = (now/200) % (Math.PI*2);
+    ctx.save();
+    ctx.translate(CW/2, CH/2);
+    ctx.rotate(spinAngle);
+    ctx.strokeStyle = COLOR.accent; ctx.lineWidth = 4; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(0, 0, 22, 0, Math.PI*1.3); ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = COLOR.text2;
+    ctx.font = "500 13px -apple-system, 'Segoe UI', sans-serif";
+    ctx.fillText("호스트에 접속하고 있어요", CW/2, CH/2 + 50);
+
+    drawButtons(connectingButtons());
+  }
+
+  // 토스 스타일 버튼 — variant 로 분기
+  // variant: "card" (흰 배경 + 보더, 호버 시 그린 보더), "primary" (그린 솔리드),
+  //          "secondary" (흰 + 그린 보더 + 그린 텍스트), "ghost" (배경 없음, 라이트 텍스트),
+  //          "code" (그린 틴트 배경 + 다크 모노 텍스트)
+  function drawButtons(buttons) {
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i < buttons.length; i++) {
+      const b = buttons[i];
+      const hover = i === hoveredBtn;
+      const variant = b.variant || "card";
+      const accent = b.color || COLOR.accent;
+      const radius = b.radius != null ? b.radius : 14;
+      const labelSize = b.labelSize || (b.h >= 80 ? 22 : (b.h >= 60 ? 18 : 15));
+      const hasSub = !!b.sub;
+
+      let bgFill, borderCol, borderW, textCol, subCol, shadow = false;
+      if (variant === "primary") {
+        bgFill = hover ? COLOR.accentDark : accent;
+        borderCol = null;
+        textCol = "#ffffff";
+        subCol = "rgba(255,255,255,0.78)";
+        shadow = true;
+      } else if (variant === "secondary") {
+        bgFill = hover ? COLOR.accentTint : "#ffffff";
+        borderCol = accent;
+        borderW = 1.5;
+        textCol = accent;
+        subCol = "rgba(43,174,102,0.7)";
+      } else if (variant === "ghost") {
+        bgFill = hover ? COLOR.bg3 : null;
+        borderCol = null;
+        textCol = COLOR.text2;
+        subCol = COLOR.text3;
+      } else if (variant === "code") {
+        bgFill = hover ? "#D7EFE0" : COLOR.accentTint;
+        borderCol = hover ? accent : "rgba(43,174,102,0.30)";
+        borderW = 1.5;
+        textCol = COLOR.text1;
+        subCol = COLOR.text3;
+      } else { // card
+        bgFill = "#ffffff";
+        borderCol = hover ? accent : COLOR.border;
+        borderW = hover ? 2 : 1;
+        textCol = COLOR.text1;
+        subCol = hover ? accent : COLOR.text3;
+        shadow = true;
+      }
+
+      // 그림자 (호버 시 살짝 띄움)
+      if (shadow) {
+        ctx.save();
+        ctx.shadowColor = hover ? "rgba(43,174,102,0.18)" : "rgba(25,31,40,0.06)";
+        ctx.shadowBlur = hover ? 14 : 6;
+        ctx.shadowOffsetY = hover ? 4 : 2;
+      }
+      if (bgFill) {
+        ctx.fillStyle = bgFill;
+        roundRect(b.x, b.y, b.w, b.h, radius); ctx.fill();
+      }
+      if (shadow) ctx.restore();
+
+      if (borderCol) {
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = borderW || 1;
+        roundRect(b.x, b.y, b.w, b.h, radius); ctx.stroke();
+      }
+
+      // 액센트 상단 바 (선택 — 카드 variant 에서 difficulty 등 표시용)
+      if (b.accentBar && (variant === "card" || variant === "secondary")) {
+        ctx.fillStyle = b.accentBar;
+        ctx.fillRect(b.x + radius - 1, b.y, b.w - 2*(radius-1), 3);
+      }
+
+      // 텍스트
+      const fontFamily = "-apple-system, 'Segoe UI', Pretendard, sans-serif";
+      if (hasSub) {
+        const subSize = 11;
+        const gap = 4;
+        const blockH = subSize + gap + labelSize;
+        const blockTop = b.y + (b.h - blockH) / 2;
+        ctx.fillStyle = subCol;
+        ctx.font = "600 " + subSize + "px " + fontFamily;
+        ctx.fillText(b.sub, b.x + b.w/2, blockTop + subSize / 2);
+        ctx.fillStyle = textCol;
+        ctx.font = "700 " + labelSize + "px " + fontFamily;
+        ctx.fillText(b.label, b.x + b.w/2, blockTop + subSize + gap + labelSize / 2);
+      } else {
+        ctx.fillStyle = textCol;
+        ctx.font = "700 " + labelSize + "px " + fontFamily;
+        ctx.fillText(b.label, b.x + b.w/2, b.y + b.h / 2);
+      }
+    }
+    ctx.textBaseline = "alphabetic";
+  }
+
+  // 더 이상 큰 카드 래퍼는 사용하지 않음(배경이 흰색이므로) — 함수는 호환을 위해 no-op
+  function drawMenuCard() {}
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.lineTo(x+w-r, y);
+    ctx.quadraticCurveTo(x+w, y, x+w, y+r);
+    ctx.lineTo(x+w, y+h-r);
+    ctx.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+    ctx.lineTo(x+r, y+h);
+    ctx.quadraticCurveTo(x, y+h, x, y+h-r);
+    ctx.lineTo(x, y+r);
+    ctx.quadraticCurveTo(x, y, x+r, y);
+    ctx.closePath();
+  }
+
+  // ============================================================
+  // 메인 루프
+  // ============================================================
+  function loop(now) {
+    if (gameState === "playing") {
+      if (mode === "online" && localSlot === "ai") {
+        // 게스트: 시뮬레이션 안 함. 호스트 상태 끊김 감지만.
+        if (connStatus === "connected" && now - lastStateRecv > DISCONNECT_TIMEOUT_MS) {
+          onDisconnect();
+        }
+      } else {
+        // 호스트 또는 AI 모드
+        updateMovement(player, now);
+        updateMovement(ai, now);
+        updateBalloons(now);
+        updateExplosions(now);
+
+        if (mode === "ai") {
+          const aiTickMs = DIFFICULTY_CONFIG[difficulty].tickMs;
+          if (now - lastAITick >= aiTickMs) { decideAI(now); lastAITick = now; }
+        }
+        // 바늘 자동 사용 — AI 모드에서만 (온라인 모드의 ai 슬롯은 사람이 조작)
+        if (mode === "ai" && ai.alive && ai.trapped && ai.hasNeedle && now - ai.trappedAt >= AI_NEEDLE_DELAY_MS) {
+          ai.trapped = false; ai.hasNeedle = false;
+        }
+        // 갇힘 자동 사망
+        for (const c of [player, ai]) {
+          if (c.alive && c.trapped && now - c.trappedAt >= TRAP_TIMEOUT_MS) {
+            c.alive = false;
+            if (mode === "online") {
+              gameOver = (c === slotChar(localSlot)) ? "lose" : "win";
+            } else {
+              gameOver = (c === player) ? "lose" : "win";
+            }
+          }
+        }
+        checkTouchKill();
+        if (gameOver) gameState = "ended";
+
+        // 호스트라면 20Hz 로 상태 송출
+        if (mode === "online" && localSlot === "player" && connection && connection.open) {
+          if (now - lastSyncSend >= SYNC_RATE_MS) {
+            sendState(now);
+            lastSyncSend = now;
+          }
+        }
+      }
+    } else if (gameState === "ended") {
+      updateExplosions(now);
+      // 종료 후에도 호스트는 마지막 상태 한두 번 더 송신해 게스트도 종료화면 보게 함
+      if (mode === "online" && localSlot === "player" && connection && connection.open) {
+        if (now - lastSyncSend >= SYNC_RATE_MS) {
+          sendState(now);
+          lastSyncSend = now;
+        }
+      }
+    }
+    render(now);
+    requestAnimationFrame(loop);
+  }
+
+  showMenu();
+  // 공유 링크로 진입한 경우: 초기 메뉴를 거치지 않고 바로 참여 흐름으로
+  const _urlRoom = getUrlRoomCode();
+  if (_urlRoom && _urlRoom.startsWith(ROOM_PREFIX)) {
+    setTimeout(() => { joinRoom(_urlRoom); }, 200);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
